@@ -1,3 +1,4 @@
+#include <sdkconfig.h>
 #include "genesis.hpp"
 
 #pragma GCC optimize("Ofast")
@@ -496,10 +497,24 @@ static void reset_genesis_runtime_state() {
   }
 }
 
+// On the ESP32-P4 (the Tab5) the internal heap also hands out the LP SRAM once
+// the HP SRAM is fragmented (CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP), and
+// code several times slower there. So there: hot buffers from the HP SRAM only
+// (MALLOC_CAP_DMA: all of it is, the LP SRAM is not), else PSRAM; and the sound
+// task's stack in PSRAM, which is cached and as fast as the HP SRAM. Elsewhere
+// as before (PSRAM is much slower on the S3).
+#if CONFIG_IDF_TARGET_ESP32P4
+#define GENESIS_HOT_INTERNAL_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
+#define GENESIS_SOUND_STACK_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#else
+#define GENESIS_HOT_INTERNAL_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define GENESIS_SOUND_STACK_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#endif
+
 static void *allocate_hot_memory(size_t size, const char *name = "hot") {
   // internal only while the system keeps its headroom (GENESIS_INTERNAL_RESERVE_BYTES)
   void *ptr = genesis_internal_has_headroom(size)
-    ? heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
+    ? heap_caps_malloc(size, GENESIS_HOT_INTERNAL_CAPS) : nullptr;
   const bool internal = (ptr != nullptr);
   if (!ptr) {
     ptr = heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
@@ -867,10 +882,10 @@ static void sound_task_fn(void *arg) {
     PERF_ACC(snd, t0);
     xSemaphoreGive(sound_done_sem);
   }
-  // Unblock any waiter and self-delete.
+  // Unblock any waiter, then park: a task whose stack was allocated with caps
+  // cannot delete itself (genesis_sound_task_destroy frees it).
   xSemaphoreGive(sound_done_sem);
-  sound_task_handle = nullptr;
-  vTaskDelete(nullptr);
+  vTaskSuspend(nullptr);
 }
 
 // Core 0: hand the frame to core 1.
@@ -899,9 +914,12 @@ static bool genesis_sound_task_create(void) {
   // samples, not the audio task being starved.) The BUSREQ handshake stays
   // correct because z80_halted is already 1 between scanlines (when the sound
   // task would be preempted).
-  BaseType_t ok = xTaskCreatePinnedToCore(sound_task_fn, "genesis_snd",
-                                          4 * 1024, nullptr, 20,
-                                          &sound_task_handle, 1);
+  BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(sound_task_fn, "genesis_snd",
+                                                  4 * 1024, nullptr, 20,
+                                                  &sound_task_handle, 1,
+                                                  GENESIS_SOUND_STACK_CAPS);
+  if (ok != pdPASS)
+    sound_task_handle = nullptr;
   return ok == pdPASS;
 }
 
@@ -909,9 +927,13 @@ static void genesis_sound_task_destroy(void) {
   if (sound_task_handle) {
     sound_task_quit = true;
     xSemaphoreGive(sound_start_sem); // wake the task so it observes quit
-    // Wait for it to acknowledge (it gives done before deleting itself).
+    // Wait for it to acknowledge (it gives done, then parks), then free it.
     if (sound_done_sem)
       xSemaphoreTake(sound_done_sem, pdMS_TO_TICKS(100));
+    for (int i = 0; i < 100 && eTaskGetState(sound_task_handle) != eSuspended; i++)
+      vTaskDelay(pdMS_TO_TICKS(1));
+    if (eTaskGetState(sound_task_handle) == eSuspended)
+      vTaskDeleteWithCaps(sound_task_handle);
     sound_task_handle = nullptr;
   }
   if (sound_start_sem) { vSemaphoreDelete(sound_start_sem); sound_start_sem = nullptr; }
