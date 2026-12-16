@@ -12,12 +12,36 @@ namespace {
 
 constexpr uint16_t kWidth = 320, kHeight = 224;
 
+// the settings (the firmware's pause menu): the 68000 clock, where the core
+// is built with it (as the box's firmware builds it: sdk/CMakeLists.txt)
+#ifdef M68K_OVERCLOCK_SHIFT
+const char *const kClocks[] = {"Normal", "125%"};
+const sdk::settings::Setting kSettings[] = {
+    {.key = "cpu_clock",
+     .label = "68000 clock",
+     .kind = sdk::settings::Kind::Choice,
+     .default_value = 0,
+     .min = 0,
+     .max = 0,
+     .step = 0,
+     .choices = kClocks,
+     .choice_count = 2},
+};
+constexpr uint32_t kSettingCount = 1;
+void apply_settings() { genesis_set_cpu_percent(sdk::settings::value(0) ? 125 : 100); }
+#else
+const sdk::settings::Setting *const kSettings = nullptr;
+constexpr uint32_t kSettingCount = 0;
+void apply_settings() {}
+#endif
+
 class GenesisCore final : public sdk::Core {
 public:
   sdk::Status start(const sdk::LaunchInfo &game) noexcept override {
     if (!game.rom_data || !game.rom_size) {
       return sdk::Status::Unsupported; // (the port reads the ROM from memory)
     }
+    apply_settings(); // (the clock: kept for init)
     init_genesis(const_cast<uint8_t *>(game.rom_data), game.rom_size);
     // (a failed init has undone itself: deinit_genesis())
     return genesis_is_initialized() ? sdk::Status::Ok : sdk::Status::NoMemory;
@@ -59,6 +83,8 @@ public:
 
   void paused(bool) noexcept override {}
 
+  void settings_changed() noexcept override { apply_settings(); }
+
   void stop() noexcept override { deinit_genesis(); }
 };
 
@@ -73,6 +99,8 @@ const sdk::CoreInfo s_info = {
     .display_width = kWidth,
     .display_height = kHeight,
     .core = &s_core,
+    .settings = kSettings,
+    .setting_count = kSettingCount,
 };
 
 } // namespace

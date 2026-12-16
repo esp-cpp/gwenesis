@@ -37,11 +37,16 @@ else()
   set(target_options -fjump-tables -ftree-switch-conversion)
 endif()
 
+set(port_sources "${G}/port/genesis.cpp" "${G}/port/genesis_shared_memory.cpp" "${G}/port/z80_shared_memory.cpp")
 emu_sdk_add_core(genesis
   VERSION "${version}"
-  SOURCES ${core_sources} "${G}/port/genesis.cpp" "${G}/port/genesis_shared_memory.cpp"
-          "${G}/port/z80_shared_memory.cpp" "${CMAKE_CURRENT_LIST_DIR}/genesis_core.cpp"
+  SOURCES ${core_sources} ${port_sources} "${CMAKE_CURRENT_LIST_DIR}/genesis_core.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/platform.cpp"
+  # internal RAM, as in the firmwares: the IRAM_ATTR functions (sdk/include's
+  # esp_attr.h makes them the core's fast code) and the emulator's statics
+  # (16 KB: the VDP's sprite caches and line tables, the CPUs' and sound
+  # chips' state), which a firmware's .bss has in internal RAM
+  FAST_DATA_SOURCES ${core_sources} ${port_sources}
   # (sdk/include first: its stand-ins shadow the firmware's headers)
   INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/include" "${G}/port/include" "${G}/src" ${include_dirs}
   DEFINITIONS "GENESIS_CORE_VERSION=\"${version}\"" GWENESIS_AUDIO_ACCURATE=0 ${target_definitions}
