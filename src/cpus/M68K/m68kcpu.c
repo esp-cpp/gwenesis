@@ -238,14 +238,23 @@ void m68k_set_irq_delay(unsigned int int_level)
     if ((REG_IR & 0xF000) != 0x2000)
     {
       /* Finish executing current instruction */
-      USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
+      const unsigned int current_cycles = CYC_INSTRUCTION[REG_IR];
+      USE_CYCLES(current_cycles);
 
       /* One instruction delay before interrupt */
       irq_latency = 1;
       m68ki_trace_t1() /* auto-disable (see m68kcpu.h) */
       m68ki_use_data_space() /* auto-disable (see m68kcpu.h) */
       REG_IR = m68ki_read_imm_16();
-      m68ki_instruction_jump_table[REG_IR]();
+      const unsigned int next_cycles = m68ki_instruction_jump_table[REG_IR]();
+      /* m68k_run() charges the current instruction's cycles (its handler's
+       * return value) again once this returns: charge the next one's instead */
+      USE_CYCLES(next_cycles);
+#ifdef M68K_OVERCLOCK_SHIFT
+      m68ki_cpu->cycles -= (current_cycles * m68ki_cpu->cycle_ratio) >> M68K_OVERCLOCK_SHIFT;
+#else
+      m68ki_cpu->cycles -= current_cycles;
+#endif
       m68ki_exception_if_trace() /* auto-disable (see m68kcpu.h) */
       irq_latency = 0;
     }
@@ -382,9 +391,10 @@ void m68k_run(unsigned int cycles)
 
 //    printf("PC=%x IR=%x CYCLES=%d \n",m68k->pc,REG_IR,CYC_INSTRUCTION[REG_IR]);
 
-    /* Execute instruction */
-    m68ki_instruction_jump_table[REG_IR]();
-    USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
+    /* Execute instruction: its handler returns its cycles (kept apart from
+     * USE_CYCLES, as the handler may also change the count itself) */
+    const unsigned int cycles_used = m68ki_instruction_jump_table[REG_IR]();
+    USE_CYCLES(cycles_used);
 
 #ifdef M68K_IDLE_SKIP
     /* a short backward jump: maybe the end of a wait loop */

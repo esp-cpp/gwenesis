@@ -300,8 +300,9 @@ typedef struct
 
 typedef struct
 {
-  cpu_memory_map memory_map[256]; /* memory mapping */
-
+  /* (no memory_map[256]: nothing read it -- the bus reads ROM / RAM
+   * directly, see m68kcpu.h -- and its 5 KB put the registers below 5 KB
+   * into the block; the state is ~280 bytes without it) */
   cpu_idle_t poll;      /* polling detection */
 
   uint32 cycles;          /* current master cycle count */
