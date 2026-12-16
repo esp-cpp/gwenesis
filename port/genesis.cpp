@@ -13,10 +13,22 @@
 #include <esp_heap_caps.h>
 #include <esp_rom_sys.h>
 
-#if GENESIS_DUAL_CORE
+// The few OS services this file uses: FreeRTOS in a firmware's build, the
+// emulator SDK's in the SDK core's (sdk/: the core as a file of its own)
+#if EMU_SDK_CORE_BUILD
+#include "emu/sdk.hpp"
+static inline void genesis_yield() { emu::sdk::task::yield(); }
+static inline void genesis_sleep_us(int64_t us) { emu::sdk::timer::sleep_us(static_cast<uint32_t>(us)); }
+static inline void genesis_delay_tick() { emu::sdk::timer::sleep_us(1000); }
+#else
+#include <chrono>
+#include <thread>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+static inline void genesis_yield() { taskYIELD(); }
+static inline void genesis_sleep_us(int64_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); }
+static inline void genesis_delay_tick() { vTaskDelay(1); }
 #endif
 
 extern "C" {
@@ -809,7 +821,7 @@ static inline IRAM_ATTR void sound_wait_for_line(int line) {
       if (core0_line.load(std::memory_order_acquire) >= line)
         return;
     }
-    taskYIELD();
+    genesis_yield();
   }
 }
 
@@ -864,6 +876,63 @@ static IRAM_ATTR void sound_unit_run_frame(int screen_height, int lines_per_fram
 // video task. Coordination is two binary semaphores: core 0 gives "start",
 // runs the 68k+VDP, then takes "done"; the sound task takes "start", runs the
 // sound frame, then gives "done".
+#if EMU_SDK_CORE_BUILD
+// In the SDK core: the SDK's tasks and semaphores. The task runs on the
+// other CPU, at the game task's priority (the firmware build's choice: the
+// video task's), and ends by returning; destroy joins it.
+static emu::sdk::task::Task *sound_task_handle = nullptr;
+static emu::sdk::sync::Semaphore *sound_start_sem = nullptr;
+static emu::sdk::sync::Semaphore *sound_done_sem = nullptr;
+static volatile int sound_frame_screen_height = 0;
+static volatile int sound_frame_lines = 0;
+static volatile bool sound_task_quit = false;
+
+static void sound_task_fn(void *arg) {
+  (void)arg;
+  for (;;) {
+    emu::sdk::sync::take(sound_start_sem, emu::sdk::sync::kForever);
+    if (sound_task_quit)
+      break;
+    uint32_t t0 = PERF_NOW();
+    sound_unit_run_frame(sound_frame_screen_height, sound_frame_lines);
+    PERF_ACC(snd, t0);
+    emu::sdk::sync::give(sound_done_sem);
+  }
+  emu::sdk::sync::give(sound_done_sem); // (unblock any waiter)
+}
+
+static inline void sound_frame_start(int screen_height, int lines_per_frame) {
+  sound_frame_screen_height = screen_height;
+  sound_frame_lines = lines_per_frame;
+  emu::sdk::sync::give(sound_start_sem);
+}
+
+static inline void sound_frame_wait(void) {
+  emu::sdk::sync::take(sound_done_sem, emu::sdk::sync::kForever);
+}
+
+static bool genesis_sound_task_create(void) {
+  sound_task_quit = false;
+  sound_start_sem = emu::sdk::sync::semaphore(1, 0);
+  sound_done_sem = emu::sdk::sync::semaphore(1, 0);
+  if (!sound_start_sem || !sound_done_sem)
+    return false;
+  sound_task_handle = emu::sdk::task::start("genesis_snd", sound_task_fn, nullptr, 4 * 1024, 0,
+                                            1 - emu::sdk::task::cpu());
+  return sound_task_handle != nullptr;
+}
+
+static void genesis_sound_task_destroy(void) {
+  if (sound_task_handle) {
+    sound_task_quit = true;
+    emu::sdk::sync::give(sound_start_sem); // wake the task so it observes quit
+    emu::sdk::task::join(sound_task_handle);
+    sound_task_handle = nullptr;
+  }
+  if (sound_start_sem) { emu::sdk::sync::destroy(sound_start_sem); sound_start_sem = nullptr; }
+  if (sound_done_sem) { emu::sdk::sync::destroy(sound_done_sem); sound_done_sem = nullptr; }
+}
+#else
 static TaskHandle_t sound_task_handle = nullptr;
 static SemaphoreHandle_t sound_start_sem = nullptr;
 static SemaphoreHandle_t sound_done_sem = nullptr;
@@ -939,6 +1008,7 @@ static void genesis_sound_task_destroy(void) {
   if (sound_start_sem) { vSemaphoreDelete(sound_start_sem); sound_start_sem = nullptr; }
   if (sound_done_sem) { vSemaphoreDelete(sound_done_sem); sound_done_sem = nullptr; }
 }
+#endif // EMU_SDK_CORE_BUILD
 #endif // GENESIS_DUAL_CORE
 
 static void init(uint8_t *romdata, size_t rom_data_size) {
@@ -1346,10 +1416,10 @@ void IRAM_ATTR run_genesis_rom() {
     // did the same when late).
     pacer_behind = next_deadline != 0;
     next_deadline = end;
-    vTaskDelay(1);
+    genesis_delay_tick();
   } else if (end < next_deadline) {
     pacer_behind = false;
-    std::this_thread::sleep_for(std::chrono::microseconds(next_deadline - end));
+    genesis_sleep_us(next_deadline - end);
   } else {
     // past the deadline but within a period: the running deadline will absorb
     // it if the next frames finish early; tell the skip rule we are behind.
